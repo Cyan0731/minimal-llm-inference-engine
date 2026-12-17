@@ -1,0 +1,11 @@
+﻿__pycache__/
+*.py[cod]
+.venv/
+venv/
+traces/*.json
+traces/*.nsys-rep
+traces/*.sqlite
+models/
+*.safetensors
+*.bin
+.DS_Store
