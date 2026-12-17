@@ -9,3 +9,5 @@ models/
 *.safetensors
 *.bin
 .DS_Store
+
+kernels/triton_practice.py
