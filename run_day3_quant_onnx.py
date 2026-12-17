@@ -35,7 +35,7 @@ def eval_wikitext2_ppl(model, tokenizer, device="cuda", seq_len=512, max_chunks=
 
 
 # ==============================================================================
-# Static-Shape ONNX Export Wrapper (對應高通 QAIC / QNN AOT 靜態圖輸入標準)
+# Static-Shape ONNX Export Wrapper
 # ==============================================================================
 class StaticDecodeAttentionExport(nn.Module):
     """單層 GQA Static KV Cache Decode Block（固定形狀輸入輸出，零動態控制流）"""
@@ -110,44 +110,48 @@ def main():
     # 1. BF16 Baseline
     bf16_gb = get_model_weight_gb(base_model)
     bf16_ppl = eval_wikitext2_ppl(base_model, tokenizer, device=device)
-    results.append(("BF16 (Baseline)", bf16_gb, 1.0, bf16_ppl, 0.0))
+    results.append(("BF16\n(Baseline)", bf16_gb, 1.0, bf16_ppl, 0.0))
 
-    # 2. W8A16 (Per-Channel INT8)
-    m_w8 = quantize_model(copy.deepcopy(base_model), mode="w8a16").eval()
-    w8_gb = get_model_weight_gb(m_w8)
-    w8_ppl = eval_wikitext2_ppl(m_w8, tokenizer, device=device)
-    results.append(("W8A16 (INT8)", w8_gb, bf16_gb / w8_gb, w8_ppl, w8_ppl - bf16_ppl))
-    del m_w8
-    torch.cuda.empty_cache()
+    configs = [
+        ("W8A16\n(INT8)", "w8a16", 128),
+        ("W4A16 Sym\n(g=128)", "w4a16", 128),
+        ("W4A16 Asym\n(g=128)", "w4a16_asym", 128),
+        ("W4A16 Asym\n(g=64)", "w4a16_asym", 64),
+    ]
 
-    # 3. W4A16 (Group-128 Bit-Packed INT4)
-    m_w4 = quantize_model(copy.deepcopy(base_model), mode="w4a16", group_size=128).eval()
-    w4_gb = get_model_weight_gb(m_w4)
-    w4_ppl = eval_wikitext2_ppl(m_w4, tokenizer, device=device)
-    results.append(("W4A16 (INT4, g=128)", w4_gb, bf16_gb / w4_gb, w4_ppl, w4_ppl - bf16_ppl))
-    del m_w4, base_model
+    for label, mode, g in configs:
+        m_q = quantize_model(copy.deepcopy(base_model), mode=mode, group_size=g).eval()
+        q_gb = get_model_weight_gb(m_q)
+        q_ppl = eval_wikitext2_ppl(m_q, tokenizer, device=device)
+        results.append((label, q_gb, bf16_gb / q_gb, q_ppl, q_ppl - bf16_ppl))
+        del m_q
+        torch.cuda.empty_cache()
+
+    del base_model
     torch.cuda.empty_cache()
 
     print("\n| Precision | Weight Footprint (GB) | Compression | WikiText-2 PPL | Delta PPL |")
     print("| :--- | :---: | :---: | :---: | :---: |")
     for name, gb, comp, ppl, dppl in results:
-        print(f"| {name} | {gb:.2f} GB | **{comp:.2f}x** | {ppl:.3f} | {dppl:+.3f} |")
+        clean_name = name.replace("\n", " ")
+        print(f"| {clean_name} | {gb:.2f} GB | **{comp:.2f}x** | {ppl:.3f} | {dppl:+.3f} |")
 
     # 繪製 Memory vs. PPL 權衡圖
     names = [r[0] for r in results]
     gbs = [r[1] for r in results]
     ppls = [r[3] for r in results]
+    colors = ["#6c757d", "#0275d8", "#d9534f", "#f0ad4e", "#5cb85c"]
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.2), dpi=150)
-    b1 = ax1.bar(names, gbs, width=0.5, color=["#6c757d", "#0275d8", "#5cb85c"])
-    ax1.bar_label(b1, fmt="%.2f GB", padding=3, fontweight="bold")
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4.5), dpi=150)
+    b1 = ax1.bar(names, gbs, width=0.55, color=colors)
+    ax1.bar_label(b1, fmt="%.2f GB", padding=3, fontweight="bold", fontsize=9)
     ax1.set_title("Model Weight Footprint (Lower is Better)", fontweight="bold")
     ax1.set_ylabel("Memory (GB)")
     ax1.set_ylim(0, max(gbs) * 1.25)
     ax1.grid(axis="y", linestyle=":", alpha=0.5)
 
-    b2 = ax2.bar(names, ppls, width=0.5, color=["#6c757d", "#0275d8", "#5cb85c"])
-    ax2.bar_label(b2, fmt="%.2f", padding=3, fontweight="bold")
+    b2 = ax2.bar(names, ppls, width=0.55, color=colors)
+    ax2.bar_label(b2, fmt="%.2f", padding=3, fontweight="bold", fontsize=9)
     ax2.set_title("WikiText-2 Perplexity (Lower is Better)", fontweight="bold")
     ax2.set_ylabel("Perplexity")
     ax2.set_ylim(0, max(ppls) * 1.25)

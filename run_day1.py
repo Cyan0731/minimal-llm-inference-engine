@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-from engine.model import MinimalLLM, ModelConfig, StaticKVCache, load_minimal_llm
+from engine.model import HAS_TRITON, MinimalLLM, ModelConfig, StaticKVCache, load_minimal_llm
 from engine.roofline import analyze_decode_roofline, detect_gpu_spec, measure_empirical_bandwidth
 
 
@@ -100,6 +100,13 @@ def benchmark_decode(
 def plot_results(results: List[Dict], gpu_name: str, spec_bw: float, spec_tflops: float, out_path: str):
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.2), dpi=150)
 
+    modes_cfg = [
+        ("Eager", "#d9534f", "o"),
+        ("CUDAGraph", "#0275d8", "s"),
+        ("CUDAGraph+Triton", "#5cb85c", "^"),
+    ]
+    active_modes = [m for m in modes_cfg if any(r["mode"] == m[0] for r in results)]
+
     # --- 左圖：Roofline Model ---
     ai_range = np.logspace(-0.5, 3, 200)
     bw_roof = ai_range * spec_bw / 1e3  # TFLOP/s
@@ -110,13 +117,14 @@ def plot_results(results: List[Dict], gpu_name: str, spec_bw: float, spec_tflops
     ridge = (spec_tflops * 1e3) / spec_bw
     ax1.axvline(ridge, color="gray", linestyle="--", alpha=0.6, label=f"Ridge Point ({ridge:.1f} FLOPs/B)")
 
-    for mode, color, marker in [("Eager", "#d9534f", "o"), ("CUDAGraph", "#0275d8", "s")]:
+    for mode, color, marker in active_modes:
         pts = [r for r in results if r["mode"] == mode]
         ais = [r["ai"] for r in pts]
         tflops = [r["achieved_tflops"] for r in pts]
         ax1.scatter(ais, tflops, color=color, marker=marker, s=75, zorder=5, label=f"Decode ({mode})")
-        for r in pts:
-            ax1.annotate(f"B={r['bsz']}", (r["ai"], r["achieved_tflops"]), textcoords="offset points", xytext=(6, 4), fontsize=8)
+        if mode == active_modes[-1][0]:
+            for r in pts:
+                ax1.annotate(f"B={r['bsz']}", (r["ai"], r["achieved_tflops"]), textcoords="offset points", xytext=(6, 4), fontsize=8)
 
     ax1.set_title("Decode Stage Roofline Analysis", fontsize=12, fontweight="bold")
     ax1.set_xlabel("Arithmetic Intensity (FLOPs / Byte)")
@@ -124,17 +132,17 @@ def plot_results(results: List[Dict], gpu_name: str, spec_bw: float, spec_tflops
     ax1.grid(True, which="both", linestyle=":", alpha=0.5)
     ax1.legend(loc="lower right", fontsize=8.5)
 
-    # --- 右圖：Eager vs CUDA Graph MBU (%) ---
+    # --- 右圖：MBU (%) ---
     bszs = sorted(list({r["bsz"] for r in results}))
     x = np.arange(len(bszs))
-    w = 0.35
-    mbu_eager = [next(r["mbu_emp"] for r in results if r["mode"] == "Eager" and r["bsz"] == b) for b in bszs]
-    mbu_cg = [next(r["mbu_emp"] for r in results if r["mode"] == "CUDAGraph" and r["bsz"] == b) for b in bszs]
+    n_modes = len(active_modes)
+    w = 0.75 / n_modes
 
-    b1 = ax2.bar(x - w / 2, mbu_eager, w, label="Eager Mode", color="#d9534f", alpha=0.85)
-    b2 = ax2.bar(x + w / 2, mbu_cg, w, label="CUDA Graph", color="#0275d8", alpha=0.9)
-    ax2.bar_label(b1, fmt="%.1f%%", padding=3, fontsize=8.5)
-    ax2.bar_label(b2, fmt="%.1f%%", padding=3, fontsize=8.5)
+    for idx, (mode, color, _) in enumerate(active_modes):
+        offset = (idx - (n_modes - 1) / 2) * w
+        vals = [next(r["mbu_emp"] for r in results if r["mode"] == mode and r["bsz"] == b) for b in bszs]
+        bars = ax2.bar(x + offset, vals, w, label=mode, color=color, alpha=0.88)
+        ax2.bar_label(bars, fmt="%.1f%%", padding=3, fontsize=7.5)
 
     ax2.set_title("Model Bandwidth Utilization (vs. Empirical BW)", fontsize=12, fontweight="bold")
     ax2.set_xticks(x)
@@ -178,9 +186,13 @@ def main():
     print("\n| Mode | Batch | TTFT (ms) | TPOT P50 (ms) | Throughput (tok/s) | MBU vs Emp (%) | AI (FLOPs/B) | Peak VRAM (GB) |")
     print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
 
+    run_modes = [("Eager", False, False), ("CUDAGraph", True, False)]
+    if HAS_TRITON:
+        run_modes.append(("CUDAGraph+Triton", True, True))
+
     for bsz in args.batch_sizes:
-        for use_cg in [False, True]:
-            mode = "CUDAGraph" if use_cg else "Eager"
+        for mode, use_cg, use_tri in run_modes:
+            model.set_use_triton(use_tri)
             ttft, tpot, vram = benchmark_decode(model, bsz, args.prompt_len, args.gen_len, use_cg, dtype, device)
             rep = analyze_decode_roofline(
                 model=model,

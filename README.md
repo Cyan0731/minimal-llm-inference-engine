@@ -17,19 +17,35 @@ While benchmarked on an **NVIDIA RTX 3090 (24GB, ~936 GB/s HBM)**, every archite
 
 ---
 
-## 1. Static-Graph Engine, CUDA Graphs & Roofline Analysis (Day 1)
+## 1. Static-Graph Engine, CUDA Graphs & End-to-End Triton Integration (Day 1 + Integration)
 
 * Implemented a dependency-free `MinimalLLM` supporting **GQA**, **RoPE**, **SwiGLU**, and **pre-allocated Static KV Cache** (`index_copy_` in-place updates) to eliminate `torch.cat` memory reallocation.
-* Captured the `B=1` Decode step into a **CUDA Graph**, cutting single-token decode latency by **~2x** (from `[填入Eager ms]` ms to `[填入Graph ms]` ms) by eliminating Python/CPU dispatch overhead.
-* Profiled **TTFT**, **TPOT**, and **Model Bandwidth Utilization (MBU)** against empirical HBM bandwidth via Roofline modeling.
+* Captured the Decode step into a **CUDA Graph** and integrated custom **Triton fused kernels** (`Add+RMSNorm` and `SwiGLU`) directly into the graph execution path:
+  * **Decode (`B=1`)**: Cut single-token TPOT by **1.79x** (`12.59 ms` $\rightarrow$ `7.65 ms` $\rightarrow$ **`7.02 ms`**), boosting throughput to **142.5 tok/s** and raising empirical MBU from **29.8%** to **53.5%**.
+  * **Prefill (`TTFT`, `L=512`)**: Reduced end-to-end Prefill latency by **10%–17%** across batch sizes (`B=1`: `34.87 ms` $\rightarrow$ `28.90 ms`; `B=8`: `205.00 ms` $\rightarrow$ `182.92 ms`).
+
+| Mode | Batch | TTFT (ms) | TPOT P50 (ms) | Throughput (tok/s) | MBU vs Emp (%) | AI (FLOPs/B) | Peak VRAM (GB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Eager | 1 | 34.87 | 12.59 | 79.4 | 29.8% | 1.03 | 2.91 |
+| CUDAGraph | 1 | 31.72 | 7.65 | 130.7 | 49.0% | 1.03 | 2.89 |
+| **CUDAGraph+Triton** | **1** | **28.90** | **7.02** | **142.5** | **53.5%** | 1.03 | 2.89 |
+| Eager | 2 | 58.54 | 12.71 | 157.3 | 29.7% | 2.04 | 2.93 |
+| CUDAGraph | 2 | 58.70 | 8.47 | 236.0 | 44.5% | 2.04 | 2.91 |
+| **CUDAGraph+Triton** | **2** | **52.65** | **7.82** | **255.6** | **48.2%** | 2.04 | 2.91 |
+| Eager | 4 | 103.87 | 13.33 | 300.0 | 28.6% | 4.04 | 3.00 |
+| CUDAGraph | 4 | 103.88 | 9.11 | 438.9 | 41.8% | 4.04 | 2.98 |
+| **CUDAGraph+Triton** | **4** | **92.65** | **8.44** | **473.7** | **45.1%** | 4.04 | 2.98 |
+| Eager | 8 | 205.00 | 14.86 | 538.5 | 26.2% | 7.92 | 3.06 |
+| CUDAGraph | 8 | 204.90 | 11.08 | 722.2 | 35.1% | 7.92 | 3.02 |
+| **CUDAGraph+Triton** | **8** | **182.92** | **10.38** | **770.8** | **37.5%** | 7.92 | 3.02 |
 
 ![Day 1 Roofline](results/day1_roofline.png)
 
 ---
 
-## 2. Custom Triton Fused Kernels (Day 2)
+## 2. Custom Triton Fused Kernels Micro-Benchmark (Day 2)
 
-Hand-wrote two memory-bound Triton kernels in `kernels/triton_ops.py` to keep intermediate tensors resident in on-chip SRAM/registers:
+Hand-wrote two memory-bound Triton kernels in `triton_kernels/triton_ops.py` to keep intermediate tensors resident in on-chip SRAM/registers:
 1. **Fused Residual Add + RMSNorm**: Merges `h = x + residual` and `RMSNorm(h)` into a single pass (covering 56/57 norm layers in Qwen2.5-1.5B).
 2. **Fused SwiGLU (`SiLU(gate) * up`)**: Reduces HBM tensor transfers from 5 to 3 (matching the theoretical $5/3 = \mathbf{1.67\text{x}}$ roofline limit).
 
@@ -50,17 +66,21 @@ Hand-wrote two memory-bound Triton kernels in `kernels/triton_ops.py` to keep in
 
 ---
 
-## 3. Weight-Only Quantization (W8A16 / W4A16) & Static ONNX Export (Day 3)
+## 3. Weight-Only Quantization Ablation (W8A16 / W4A16) & Static ONNX Export (Day 3)
 
-Implemented pure-PyTorch **Per-Channel INT8 (W8A16)** and **Group-128 Bit-Packed INT4 (W4A16, 2-in-1 `uint8` packing)** in `engine/quant.py` (retaining `embed_tokens` and `lm_head` in BF16), evaluated on **WikiText-2**:
+Implemented pure-PyTorch **Per-Channel INT8 (W8A16)** and **Group-wise Bit-Packed INT4 (W4A16, 2-in-1 `uint8` packing)**—comparing Symmetric vs. Asymmetric zero-point mapping and group sizes (`g=128` vs. `g=64`)—in `engine/quant.py` (retaining `embed_tokens` and `lm_head` in BF16), evaluated on **WikiText-2**:
 
 | Precision | Weight Footprint (GB) | Compression | WikiText-2 PPL | Delta PPL |
 | :--- | :---: | :---: | :---: | :---: |
 | BF16 (Baseline) | 2.88 GB | **1.00x** | 13.021 | +0.000 |
 | W8A16 (Per-Channel INT8) | 1.66 GB | **1.74x** | 13.072 | **+0.051** |
-| W4A16 (Group-128 Bit-Packed INT4) | 1.06 GB | **2.70x** | 16.028 | +3.008 |
+| W4A16 Sym (`g=128`) | 1.06 GB | **2.70x** | 16.028 | +3.008 |
+| W4A16 Asym (`g=128`) | 1.08 GB | **2.65x** | 14.803 | +1.782 |
+| **W4A16 Asym (`g=64`)** | **1.12 GB** | **2.56x** | **14.360** | **+1.340** |
 
-* **Trade-off Analysis**: W8A16 provides a zero-calibration sweet spot (**42.4% memory reduction** with `<0.4%` PPL degradation). Naive RTN W4A16 incurs `+3.008` PPL loss on the 1.5B model due to weight/activation outliers, highlighting the necessity of calibration-aware PTQ (e.g., AWQ/GPTQ/AdaRound) for sub-8-bit deployment.
+* **Ablation & Trade-off Analysis**:
+  * **W8A16 Sweet Spot**: Achieves **42.4% memory reduction** with `<0.4%` PPL degradation (`+0.051`) without calibration.
+  * **Asymmetric + Finer Grouping**: Switching from Symmetric to Asymmetric (`g=128`) cuts 4-bit PPL error by **40.8%** (`+3.008` $\rightarrow$ `+1.782`) at only `+20 MB` zero-point overhead; further reducing group size to `g=64` lowers total error by **55.5%** (`+1.340`) while maintaining **2.56x** compression. The residual gap on a compact 1.5B model highlights why calibration-aware PTQ (e.g., AWQ/GPTQ/AdaRound) is critical for sub-8-bit production deployment.
 * **NPU Compiler-Ready Export**: Exported and verified (`onnx.checker`) a static-shape GQA Decode block (`results/static_decode_block.onnx`) with fixed tensor dimensions and explicit KV cache I/O.
 
 ![Day 3 Quantization](results/day3_quant_ppl.png)
@@ -71,12 +91,12 @@ Implemented pure-PyTorch **Per-Channel INT8 (W8A16)** and **Group-128 Bit-Packed
 
 ```text
 ├── engine/
-│   ├── model.py              # Pure-PyTorch MinimalLLM (GQA, RoPE, SwiGLU, Static KV Cache)
+│   ├── model.py              # Pure-PyTorch MinimalLLM (GQA, RoPE, SwiGLU, Static KV Cache, Triton toggle)
 │   ├── roofline.py           # TTFT/TPOT/MBU profiler & Roofline visualizer
-│   └── quant.py              # W8A16 & Bit-Packed W4A16 (g=128) quantization modules
-├── kernels/
+│   └── quant.py              # W8A16 & Symmetric/Asymmetric Bit-Packed W4A16 quantization modules
+├── triton_kernels/
 │   └── triton_ops.py         # Fused Residual+RMSNorm & Fused SwiGLU Triton kernels
 ├── results/                  # Generated benchmark charts & verified static ONNX graph
-├── run_day1.py               # Engine verification, CUDA Graph benchmark & Roofline plot
-├── run_day2_triton.py        # Triton kernel correctness & effective bandwidth benchmark
-└── run_day3_quant_onnx.py    # W8/W4 WikiText-2 PPL evaluation & static ONNX export
+├── run_day1.py               # End-to-end Eager / CUDA Graph / Triton benchmark & Roofline plot
+├── run_day2_triton.py        # Triton kernel correctness & effective bandwidth micro-benchmark
+└── run_day3_quant_onnx.py    # W8/W4 WikiText-2 PPL ablation & static ONNX export

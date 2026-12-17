@@ -10,4 +10,4 @@ models/
 *.bin
 .DS_Store
 
-kernels/triton_practice.py
+triton_kernels/triton_practice.py

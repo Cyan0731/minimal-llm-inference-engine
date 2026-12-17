@@ -5,6 +5,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    from triton_kernels.triton_ops import triton_fused_add_rmsnorm, triton_fused_swiglu
+    HAS_TRITON = True
+except ImportError:
+    HAS_TRITON = False
+
 
 @dataclass
 class ModelConfig:
@@ -119,23 +125,42 @@ class Attention(nn.Module):
 class SwiGLUMLP(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
+        self.use_triton = False
         self.gate_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
         self.up_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
         self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_triton:
+            return self.down_proj(triton_fused_swiglu(self.gate_proj(x), self.up_proj(x)))
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
 class DecoderBlock(nn.Module):
     def __init__(self, cfg: ModelConfig, layer_idx: int):
         super().__init__()
+        self.use_triton = False
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.self_attn = Attention(cfg, layer_idx)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.mlp = SwiGLUMLP(cfg)
 
-    def forward(self, x, cos, sin, input_pos, kv_cache, attn_mask=None, is_causal=False):
+    def forward(self, x, cos, sin, input_pos, kv_cache, attn_mask=None, is_causal=False, residual=None):
+        if self.use_triton:
+            if residual is None:
+                residual = x
+                normed = self.input_layernorm(x)
+            else:
+                normed, residual = triton_fused_add_rmsnorm(
+                    x, residual, self.input_layernorm.weight, self.input_layernorm.eps
+                )
+            attn_out = self.self_attn(normed, cos, sin, input_pos, kv_cache, attn_mask, is_causal)
+            normed, residual = triton_fused_add_rmsnorm(
+                attn_out, residual, self.post_attention_layernorm.weight, self.post_attention_layernorm.eps
+            )
+            mlp_out = self.mlp(normed)
+            return mlp_out, residual
+
         x = x + self.self_attn(self.input_layernorm(x), cos, sin, input_pos, kv_cache, attn_mask, is_causal)
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
@@ -145,6 +170,7 @@ class MinimalLLM(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.config = cfg
+        self.use_triton = False
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
         self.layers = nn.ModuleList([DecoderBlock(cfg, i) for i in range(cfg.num_hidden_layers)])
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
@@ -154,6 +180,14 @@ class MinimalLLM(nn.Module):
 
         self.register_buffer("cos_cached", None, persistent=False)
         self.register_buffer("sin_cached", None, persistent=False)
+
+    def set_use_triton(self, enabled: bool):
+        if enabled and not HAS_TRITON:
+            raise RuntimeError("Triton is not available in this environment (run in WSL2/Linux).")
+        self.use_triton = enabled
+        for layer in self.layers:
+            layer.use_triton = enabled
+            layer.mlp.use_triton = enabled
 
     def init_rope(self, max_seq_len: int, device: torch.device, dtype: torch.dtype):
         cos, sin = precompute_rope(self.config.head_dim, max_seq_len, self.config.rope_theta, device)
@@ -171,9 +205,21 @@ class MinimalLLM(nn.Module):
         x = self.embed_tokens(input_ids)
         cos = self.cos_cached[input_pos].unsqueeze(0).unsqueeze(0)
         sin = self.sin_cached[input_pos].unsqueeze(0).unsqueeze(0)
+
+        if self.use_triton:
+            residual = None
+            for layer in self.layers:
+                x, residual = layer(x, cos, sin, input_pos, kv_cache, attn_mask, is_causal, residual=residual)
+            x, _ = triton_fused_add_rmsnorm(
+                x[:, -1:, :].contiguous(),
+                residual[:, -1:, :].contiguous(),
+                self.norm.weight,
+                self.norm.eps,
+            )
+            return self.lm_head(x)
+
         for layer in self.layers:
             x = layer(x, cos, sin, input_pos, kv_cache, attn_mask, is_causal)
-        # Prefill 時只對最後一個 token 算 lm_head，大幅節省顯存與算力
         x = self.norm(x[:, -1:, :])
         return self.lm_head(x)
 
